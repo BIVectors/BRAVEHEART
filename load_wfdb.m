@@ -1,7 +1,7 @@
 %%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
 % BRAVEHEART - Open source software for electrocardiographic and vectorcardiographic analysis
-% load_wfdb_dat.m -- Load Physionet/WFDB .dat files using information from .hea files
-% Copyright 2016-2025 Hans F. Stabenau and Jonathan W. Waks
+% load_wfdb.m -- Load Physionet/WFDB .dat or .mat files using information from .hea files
+% Copyright 2016-2026 Hans F. Stabenau and Jonathan W. Waks
 % 
 % Source code/executables: https://github.com/BIVectors/BRAVEHEART
 % Contact: braveheart.ecg@gmail.com
@@ -21,20 +21,28 @@
 %%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
 
 function [hz, I, II, III, avR, avF, avL, V1, V2, V3, V4, V5, V6] = ...
-    load_wfdb_dat(filename)
+    load_wfdb(filename)
 
 % Declare variables in structure E
 E = struct;
 E.I = []; E.II = []; E.III = []; E.AVR = []; E.AVL = []; E.AVF = [];
 E.V1 = [];E.V2 = []; E.V3 = []; E.V4 = []; E.V5 = []; E.V6 = [];
 
-% Need to have the .dat and .hea files with same basename in the same
+% Most WFDB format files are .dat, but some .mat do exist.  
+% .mat files are now supported
+
+% Need to have the .dat, .mat and .hea files with same basename in the same
 % directory of the load will not work.  There are no default values if the
 % .hea file is missing
-[fdir,fname,~] = fileparts(filename);
+[fdir, fname, fext] = fileparts(filename);
+fext = lower(char(fext));
+
+if ~ismember(fext, {'.hea', '.dat', '.mat'})
+    error("WFDB record must be selected via its .hea, .dat, or .mat file (got '%s')", fext)
+end
 
 if ~isfile(strcat(fullfile(fdir,fname),'.hea'))
-    error("Physionet format header (.hea) file not found in same directory as .dat file")
+    error("WFDB header (%s.hea) not found in same directory as %s%s", fname, fname, fext)
 end
 
 % Read header file
@@ -64,6 +72,7 @@ sig_length = NaN;
 % Extract fs (col 3) if present
 if size(H,2) >= 3 && ~ismissing(H(1,3))
     hz = str2double(H{1,3});
+    assert(~isnan(hz) && hz > 0, "Could not parse sampling rate '%s'", H{1,3});
 end
 
 % Extract signal length if present
@@ -77,7 +86,8 @@ while size(H,1) > num_leads + 1
 end
 
 % For signal specific lines the order is:
-% 1) filename, 2) format, 3) gain information, 4) ADC resolution, 5) byte offset, 6) initial ADC value, 7) checksum, 8) block size, 9) signal name
+% 1) filename, 2) format, 3) gain information, 4) ADC resolution, 5) ADC zero, 6) initial ADC value, 7) checksum, 8) block size, 9) signal name
+% Note the byte offset is the optional +N suffix on the format field (e.g. 16+24)
 % Gain information includes a string in the format of gain(zero)/units
 % We do not need block size (col 7) or ADC resolution (col 4)
 % In practice, all 12-lead ECG files will need to have the leads labeled, so should all have 9 columns
@@ -88,33 +98,91 @@ units_str = cell(1,num_leads);          % ADC gain(ADC zero)/units string to par
 units = cell(1,num_leads);              % Units 
 zero = zeros(1,num_leads);              % ADC zero value
 unitspermv = zeros(1,num_leads);        % ADC gain = ADC units per mV
-byte_offset = zeros(1,num_leads);       % Byte offset (for reading .dat files)
+byte_offset = zeros(1,num_leads);       % Byte offset into signal file (+N suffix on format field)
+adc_zero = zeros(1,num_leads);          % ADC zero 
 init_value = zeros(1, num_leads);       % First ADC value of each lead
 checksum = zeros(1, num_leads);         % Checksum for each lead
 leads = strings(1, num_leads);          % Lead names
-dat_files = strings(1,num_leads);        % Name of linked .dat file (for multiple .dat files per .hea file)
+dat_files = strings(1,num_leads);       % Name of linked .dat or .mat file (for multiple .dat/.mat files per .hea file)
 
 % Parse the signal specific lines
 for i = 2:1 + num_leads
-    dat_files(i-1) = H{i,1};                    % .dat file that contains the signal
-    format_array(i-1) = str2double(H{i,2});     % Storage format
+    dat_files(i-1) = H{i,1};                    % .dat or .mat file that contains the signal
+
+  % Format field is format[xsamples_per_frame][:skew][+byte_offset]
+    % e.g. 16, 16+24, 16x1+192
+    fmt_str = char(H{i,2});
+
+    % Validate the whole field first (parts must appear in this order)
+    if isempty(regexp(fmt_str, '^\d+(x\d+)?(:\d+)?(\+\d+)?$', 'once'))
+        error("Could not parse WFDB format field '%s' for signal %d", fmt_str, i-1);
+    end
+
+    % Extract each part separately; 'match','once' returns '' if the part is absent
+    fmt_num = regexp(fmt_str, '^\d+', 'match', 'once');
+    spf_str = regexp(fmt_str, '(?<=x)\d+', 'match', 'once');
+    skew_str = regexp(fmt_str, '(?<=:)\d+', 'match', 'once');
+    off_str = regexp(fmt_str, '(?<=\+)\d+', 'match', 'once');
+
+    format_array(i-1) = str2double(fmt_num);   % Storage format
+
+    % Only 1 sample per frame is supported (all signals at the base sampling rate)
+    if ~isempty(spf_str) && str2double(spf_str) ~= 1
+        error("WFDB format field '%s' for signal %d has %s samples per frame; only 1 is supported", fmt_str, i-1, spf_str);
+    end
+
+    % Only zero skew is supported (signals not time-shifted relative to each other)
+    if ~isempty(skew_str) && str2double(skew_str) ~= 0
+        error("WFDB format field '%s' for signal %d has skew %s; only 0 is supported", fmt_str, i-1, skew_str);
+    end
+
+    % Byte offset (0 if no +N suffix)
+    if ~isempty(off_str)
+        byte_offset(i-1) = str2double(off_str);
+    else
+        byte_offset(i-1) = 0;
+    end
+
+
     units_str{i-1} = H{i,3};                    % Gain information (to be further parsed)
-    byte_offset(i-1) = str2double(H{i,5});      % Byte offset
+
+    adc_zero(i-1) = str2double(H{i,5});         % ADC zero
+        if isnan(adc_zero(i-1))
+            adc_zero(i-1) = 0;
+        end
+
     init_value(i-1) = str2double(H{i,6});       % Initial ADC value
+
     checksum(i-1) = str2double(H{i,7});         % Checksum
+
     leads(i-1) = upper(H{i,9});                 % Lead name
 end
+
+% Every signal must have a lead name, and each name must appear only once
+assert(all(~ismissing(leads) & strlength(leads) > 0), "One or more signals in header file have no lead name");
+assert(numel(unique(leads)) == num_leads, "Duplicate lead names in header file: %s", strjoin(leads, ', '));
 
 % Make sure single format for all leads
 format = format_array(1);
 assert(length(unique(format_array)) == 1, "Encoding format not consistent throughout file")
 
-% Make sure byte offset is 0.  Other values are not currently supported.
-assert(length(unique(byte_offset)) == 1, "Variable byte offsets not supported in this version of load_physionet_dat.m");
-assert(byte_offset(1) == 0, "Nonzero byte offset not supported in this version of load_physionet_dat.m");
+% Make sure byte offset is the same for all leads.
+assert(length(unique(byte_offset)) == 1, "Variable byte offsets not supported in this version of load_wfdb.m");
 
 % Make sure only a single .dat file contains the data
-assert(length(unique(dat_files)) == 1, "Multiple .dat files not supported in this version of load_physionet_dat.m");
+assert(length(unique(dat_files)) == 1, "Multiple signal files not supported in this version of load_wfdb.m");
+
+% Signal file named in the .hea file (relative to the .hea file's directory)
+sig_file = fullfile(fdir, char(dat_files(1)));
+[~, sig_name, sig_ext] = fileparts(sig_file);
+if ~isfile(sig_file)
+    error("Signal file '%s' named in %s.hea not found", strcat(sig_name, sig_ext), fname);
+end
+ 
+% If a signal file (not the header) was selected, it must be the one the header names
+if ~strcmp(fext, '.hea') && ~strcmpi(strcat(sig_name, sig_ext), strcat(fname, fext))
+    error("%s.hea names signal file '%s', not the selected %s%s", fname, strcat(sig_name, sig_ext), fname, fext);
+end
 
 % Parse out the gain information
 units_str = string(units_str);
@@ -130,7 +198,7 @@ for i = 1:num_leads
     if ~ismissing(z)
         zero(i) = str2double(z);
     else
-        zero(i) = 0;
+        zero(i) = adc_zero(i);    % WFDB specification says baseline defaults to ADC zero
     end
 
     % Units per mv    
@@ -138,17 +206,44 @@ for i = 1:num_leads
     if ~isempty(parens_loc)
         unitspermv(i) = str2double(tmp(1:parens_loc-1));
     else
-        unitspermv(i) = str2double(tmp(isstrprop(tmp,'digit')));
+        unitspermv(i) = str2double(regexp(tmp, '^[-+]?[\d.]+(e[-+]?\d+)?', 'match', 'once'));
     end
 end
+
+% Only mV supported (WFDB specifications state that missing units default to mV)
+assert(isempty(units{1}) || strcmpi(units{1}, 'mV'), "Units '%s' not supported; only mV", units{1});
+
+% ADC gain of 0 or missing means uncalibrated signal per WFDB specifications
+assert(all(unitspermv > 0 & ~isnan(unitspermv)), "Uncalibrated signal (ADC gain 0 or missing) in header file");
 
 % Make sure all leads have same units -- have not seen this be an issue yet
 assert(length(unique(units)) == 1, "Units not consistent throughout file")
 
 %%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
 
-% Open binary .dat file
-fid=fopen(strcat(fullfile(fdir,fname),'.dat'),'r');
+% Read files
+
+% MATLAB v4 signal file (e.g. from wfdb2mat).  load() parses the .mat
+% header itself, so the byte offset is not needed.  The .mat file holds
+% one matrix with one row per signal; reading it column-major gives the
+% same sample interleaving as format 16
+if strcmpi(sig_ext, '.mat')
+   
+    S = load(sig_file);
+    vars = fieldnames(S);
+    assert(numel(vars) == 1, "Expected a single variable in WFDB .mat file %s%s", sig_name, sig_ext);
+    M = double(S.(vars{1}));
+    if size(M,1) ~= num_leads && size(M,2) == num_leads
+        M = M';     % Tolerate samples x signals orientation
+    end
+    assert(size(M,1) == num_leads, "WFDB .mat signal matrix does not have %d rows (one per signal)", num_leads);
+    f = M(:);
+else
+    % Open binary signal file and skip any byte offset
+    fid = fopen(sig_file, 'r');
+    if byte_offset(1) > 0
+        fseek(fid, byte_offset(1), 'bof');
+    end
 
 % Switch encoding based on format code
 % All 12-lead ECGs so far seem to be format 16
@@ -162,13 +257,20 @@ switch format
     case 61
         f=fread(fid,'int16','b');
     otherwise
-        error("Physionet format code %d not supported in this version of load_physionet_dat.m.  Only formats 16, 32, and 61 are implemented.", format)
+        fclose(fid);
+        error("Physionet format code %d not supported in this version of load_wfdb.m.  Only formats 16, 32, and 61 are implemented.", format)
 end
 
 % Close file
 fclose(fid);
 
+end
+
 % Now parse the raw data
+% check no partial data
+assert(mod(length(f), num_leads) == 0, ...
+    "Signal file length (%d samples) is not a whole number of frames for %d leads", length(f), num_leads);
+
 for j = 1:num_leads
     for i = 1:length(f)/num_leads
         E_raw.(leads(j))(i) = f(j+(num_leads*(i-1)));
@@ -201,7 +303,7 @@ end
 
 % Now all lead data has been extracted.  Check if missing limb leads and
 % reconstruct the missing leads if needed.  If a lead was not found in the
-% .dat/.hea files, then it is empty
+% .dat/.mat/.hea files, then it is empty
 
 if isempty(E.I) || isempty(E.II) || isempty(E.III) || ...
         isempty(E.AVR) || isempty(E.AVL) || isempty(E.AVF)

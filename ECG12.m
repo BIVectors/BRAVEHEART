@@ -156,9 +156,9 @@ classdef ECG12
                        [obj.hz, obj.I, obj.II, obj.III, obj.avR, obj.avF, obj.avL, ...
                             obj.V1, obj.V2, obj.V3, obj.V4, obj.V5, obj.V6] = load_physionet_csv(filename);
 
-                   case 'wfdb_dat'
+                   case {'wfdb_dat', 'wfdb_mat'}
                        [obj.hz, obj.I, obj.II, obj.III, obj.avR, obj.avF, obj.avL, ...
-                            obj.V1, obj.V2, obj.V3, obj.V4, obj.V5, obj.V6] = load_wfdb_dat(filename);
+                            obj.V1, obj.V2, obj.V3, obj.V4, obj.V5, obj.V6] = load_wfdb(filename);
 
                     case 'megacare_xml'
                        [obj.hz, obj.I, obj.II, obj.III, obj.avR, obj.avF, obj.avL, ...

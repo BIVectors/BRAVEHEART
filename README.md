@@ -62,7 +62,7 @@ BRAVEHEART can read a wide variety of 12-lead ECG formats including:
 4. HL7 annotated ECG (aECG) XML
 5. DICOM
 6. ISHNE
-7. Physionet/WFDB .dat
+7. Physionet/WFDB .dat and .mat
 8. SCP-ECG
 9. EDF
 10. GE Marquette ASCII
